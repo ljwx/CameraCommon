@@ -25,7 +25,9 @@ class JdcrGestureRecognizerHelper(
 
     @Volatile
     private var delegateGPU = false
-    private val gestureRecognizer by lazy { initGestureRecognizer() }
+    private val live = lazy { initGestureRecognizer(RunningMode.LIVE_STREAM) }
+    private val still = lazy { initGestureRecognizer(RunningMode.IMAGE) }
+    private var closed = false
     private val resultFlow = MutableSharedFlow<Result<JdcrHandGestureResult>>(
         replay = 0,
         extraBufferCapacity = 2,
@@ -35,22 +37,19 @@ class JdcrGestureRecognizerHelper(
     private val recognizer by lazy { JdcrGestureRecognizer(options) }
     private var lastInputTimestampMs = -1L
 
-    private fun initGestureRecognizer(): GestureRecognizer {
+    private fun initGestureRecognizer(mode: RunningMode): GestureRecognizer {
         fun createFromOptions(baseOptions: BaseOptions): GestureRecognizer {
             val optionBuilder =
                 GestureRecognizer.GestureRecognizerOptions.builder().setBaseOptions(baseOptions)
-                    .setRunningMode(RunningMode.LIVE_STREAM)
-                    .setResultListener { mpResult, _ ->
-                        val gestureResult = recognizer.processRecognitionResult(mpResult)
-                        if (gestureResult.isSuccess) {
-                            JdcrGestureLog.i("异步识别结果:" + gestureResult.getOrNull())
-                        }
-                        resultFlow.tryEmit(gestureResult)
-                    }
+                    .setRunningMode(mode)
                     .setNumHands(options.maxHand)
-                    .setErrorListener {
-                        JdcrGestureLog.e("异步识别异常", it)
-                    }
+            if (mode == RunningMode.LIVE_STREAM) {
+                optionBuilder.setResultListener { result, _ ->
+                    resultFlow.tryEmit(recognizer.processRecognitionResult(result))
+                }.setErrorListener {
+                    resultFlow.tryEmit(Result.failure(it))
+                }
+            }
             JdcrGestureLog.i("创建手势识别处理器")
             return GestureRecognizer.createFromOptions(context, optionBuilder.build())
         }
@@ -84,19 +83,20 @@ class JdcrGestureRecognizerHelper(
         return timestampMs
     }
 
-    private fun recognizeLiveStream(bitmap: Bitmap) {
-        val mpImage = BitmapImageBuilder(bitmap).build()
-        gestureRecognizer.recognizeAsync(mpImage, nextInputTimestampMs())
-    }
-
+    @Synchronized
     override fun recognizeAsyncBitmap(bitmap: Bitmap) {
-        recognizeLiveStream(bitmap)
+        check(!closed)
+        live.value.recognizeAsync(BitmapImageBuilder(bitmap).build(), nextInputTimestampMs())
     }
 
-    override suspend fun recognizeBitmap(bitmap: Bitmap): Result<JdcrHandGestureResult> {
-        val mpImage = BitmapImageBuilder(bitmap).build()
-        val result = gestureRecognizer.recognize(mpImage)
-        return recognizer.processRecognitionResult(result)
+    override suspend fun recognizeBitmap(bitmap: Bitmap): Result<JdcrHandGestureResult> = synchronized(this) {
+        check(!closed)
+        val image = BitmapImageBuilder(bitmap).build()
+        try {
+            recognizer.processRecognitionResult(still.value.recognize(image))
+        } finally {
+            image.close()
+        }
     }
 
     fun getResultFlow(): SharedFlow<Result<JdcrHandGestureResult>> {
@@ -107,8 +107,15 @@ class JdcrGestureRecognizerHelper(
         return delegateGPU
     }
 
+    @Synchronized
     fun close() {
-        gestureRecognizer.close()
+        if (closed) return
+        closed = true
+        try {
+            if (live.isInitialized()) live.value.close()
+        } finally {
+            if (still.isInitialized()) still.value.close()
+        }
     }
 
     class Options internal constructor(

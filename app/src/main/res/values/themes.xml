@@ -2,4 +2,12 @@
 <resources>
 
     <style name="Theme.JdcrCameraCommon" parent="android:Theme.Material.Light.NoActionBar" />
+
+    <style name="toolsdk_MyFullScreenTheme" parent="Theme.AppCompat.Light.NoActionBar">
+        <item name="android:windowNoTitle">true</item>
+        <item name="android:windowFullscreen">true</item>
+        <item name="android:windowBackground">#00000000</item>
+        <item name="android:windowActionBar">false</item>
+    </style>
+
 </resources>

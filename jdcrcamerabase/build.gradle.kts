@@ -1,12 +1,12 @@
 plugins {
     alias(libs.plugins.android.library)
-    alias(libs.plugins.kotlin.android)
     `maven-publish`
 }
 
 android {
+    publishing { singleVariant("release") }
     namespace = "com.jdcr.jdcrcamerabase"
-    compileSdk = 33
+    compileSdk { version = release(37) { minorApiLevel = 1 } }
 
     defaultConfig {
         minSdk = 24
@@ -28,12 +28,11 @@ android {
         sourceCompatibility = JavaVersion.VERSION_11
         targetCompatibility = JavaVersion.VERSION_11
     }
-    kotlinOptions {
-        jvmTarget = "11"
-    }
 }
 
 dependencies {
+    testImplementation(libs.junit)
+    api(project(":camera-core"))
     val kotVersion = "1.6.0"
     api("androidx.core:core-ktx:$kotVersion")
     // 2. 引入协程 (建议使用 1.6.4)
@@ -64,9 +63,9 @@ afterEvaluate {
                 from(components["release"]) //release debug
                 // JitPack 会自动填充 groupId 和 version，
                 // 但为了本地测试，你可以保留这些：
-                groupId = "com.github.jdcr"
+                groupId = providers.gradleProperty("group").getOrElse("com.github.jdcr")
                 artifactId = "camerabase"
-                version = "1.0.0-SNAPSHOT"
+                version = providers.gradleProperty("version").getOrElse("1.0.0-SNAPSHOT")
             }
         }
     }

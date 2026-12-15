@@ -62,36 +62,8 @@ fun ImageProxy.toJdcrBitmap(targetRatio: Float? = null, mirrorHorizontal: Boolea
     val nv21 = yuv420ToNv21(this)
     val rotationDegrees = this.imageInfo.rotationDegrees
 
-    // 2. 核心优化：在转 Jpeg 之前，直接计算出裁剪的 Rect
-    var cropX = 0
-    var cropY = 0
-    var cropW = this.width
-    var cropH = this.height
-
-    if (targetRatio != null) {
-        // 【极其关键】：Sensor 画面通常是横向的，而 TargetRatio 通常是竖屏 UI 的比例
-        // 如果画面需要旋转 90 度或 270 度，我们在原始横向画面上裁剪时，比例必须倒过来算
-        val isFlipped = rotationDegrees == 90 || rotationDegrees == 270
-        val activeRatio = if (isFlipped) 1f / targetRatio else targetRatio
-
-        val currentRatio = cropW.toFloat() / cropH.toFloat()
-
-        // 容差判断
-        if (kotlin.math.abs(currentRatio - activeRatio) > 0.005f) {
-            if (currentRatio > activeRatio) {
-                // 原图太宽，裁剪两边
-                cropW = (cropH * activeRatio).toInt()
-                cropX = (this.width - cropW) / 2
-            } else {
-                // 原图太高，裁剪上下
-                cropH = (this.width / activeRatio).toInt()
-                cropY = (this.height - cropH) / 2
-            }
-        }
-    }
-
-    // 生成目标区域的 Rect
-    val cropRect = Rect(cropX, cropY, cropX + cropW, cropY + cropH)
+    val crop = cameraCrop(width, height, rotationDegrees, targetRatio)
+    val cropRect = Rect(crop.left, crop.top, crop.left + crop.width, crop.top + crop.height)
 
     // 3. 使用 YuvImage 进行 JPEG 压缩 (只压缩需要的区域，大幅节省 CPU 和内存)
     val yuvImage = YuvImage(nv21, ImageFormat.NV21, this.width, this.height, null)

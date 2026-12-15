@@ -22,29 +22,34 @@ data class JdcrCameraStartConfig(
     var analysisConfig: CameraAnalysisConfig = CameraAnalysisConfig(),
 ) {
     companion object {
-        val Test = JdcrCameraStartConfig(
+        val Test get() = JdcrCameraStartConfig(
             lensFacingBack = false,
             captureConfig = CameraCaptureConfig(true),
             analysisConfig = CameraAnalysisConfig(true, throttler = 2000)
         )
-        val Capture = JdcrCameraStartConfig()
-        val Analysis =
+        val Capture get() = JdcrCameraStartConfig()
+        val Analysis get() =
             JdcrCameraStartConfig(
                 lensFacingBack = false,
                 captureConfig = CameraCaptureConfig(false),
                 analysisConfig = CameraAnalysisConfig(true)
             )
-        val AnalysisNoPreview =
+        val AnalysisNoPreview get() =
             JdcrCameraStartConfig(
                 lensFacingBack = false,
                 captureConfig = CameraCaptureConfig(false),
                 analysisConfig = CameraAnalysisConfig(true),
                 previewConfig = CameraPreviewConfig(false)
             )
-        val QRCode = JdcrCameraStartConfig(
+        val QRCode get() = JdcrCameraStartConfig(
             lensFacingBack = true,
             captureConfig = CameraCaptureConfig(false),
             analysisConfig = CameraAnalysisConfig(true)
         )
     }
 }
+
+internal fun JdcrCameraStartConfig.snapshot() = copy(
+    previewConfig = previewConfig.copy(),
+    analysisConfig = analysisConfig.copy(),
+)

@@ -2,14 +2,11 @@ package com.jdcr.jdcrcamerabase
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Matrix
 import android.net.Uri
-import android.os.Build
 import android.os.Looper
 import android.view.Surface
 import android.view.ViewGroup
 import androidx.camera.core.Camera
-import androidx.camera.core.CameraInfo
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
 import androidx.camera.core.ImageAnalysis
@@ -24,6 +21,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.doOnNextLayout
 import androidx.lifecycle.LifecycleOwner
 import com.jdcr.jdcrcamerabase.config.JdcrCameraStartConfig
+import com.jdcr.jdcrcamerabase.config.snapshot
 import com.jdcr.jdcrcamerabase.exception.JdcrCameraException
 import com.jdcr.jdcrcamerabase.state.JdcrCameraOperation
 import com.jdcr.jdcrcamerabase.state.JdcrCameraState
@@ -31,26 +29,17 @@ import com.jdcr.jdcrcamerabase.state.JdcrCameraStateError
 import com.jdcr.jdcrcamerabase.util.JdcrCameraLog
 import com.jdcr.jdcrcamerabase.util.JdcrCameraUIRotation
 import com.jdcr.jdcrcamerabase.util.JdcrCameraUtils
-import com.jdcr.jdcrcamerabase.util.toJdcrBitmap
 import kotlinx.coroutines.CoroutineExceptionHandler
-import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.channels.BufferOverflow
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.mapNotNull
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.suspendCancellableCoroutine
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.selects.select
 import java.util.concurrent.Executors
 
 class JdcrCameraHelper(
@@ -63,12 +52,13 @@ class JdcrCameraHelper(
         e.printStackTrace()
         JdcrCameraLog.e("JdcrCameraHelper协程收到异常", e)
     }
-    private val rootJob = SupervisorJob()
-    private var _scope: CoroutineScope =
-        CoroutineScope(Dispatchers.Main.immediate + rootJob + coroutineExceptionHandler)
-    private val cameraMutex = Mutex()
-
+    private val initialized = kotlinx.coroutines.CompletableDeferred<Result<ProcessCameraProvider>>()
+    private var destroyed = false
     private var cameraProvider: ProcessCameraProvider? = null
+    private val cameraStateObserver = androidx.lifecycle.Observer<CameraState> { state ->
+        updateState(state.toSessionState())
+    }
+
     private var config = JdcrCameraStartConfig.Capture
     private var camera: Camera? = null
     private var preview: Preview? = null
@@ -78,7 +68,7 @@ class JdcrCameraHelper(
     @Volatile
     private var currentLensFacingBack = true
     private var boundUseCases: List<UseCase> = emptyList()
-    private var currentUseCases: List<UseCase> = emptyList()
+    private var diagnostics: PreviewDiagnostics? = null
 
     @Volatile
     private var uiRotationDegrees: JdcrCameraUIRotation = JdcrCameraUIRotation.DEGREES_0 //ui旋转角度
@@ -97,38 +87,18 @@ class JdcrCameraHelper(
     private var lastOperation: JdcrCameraOperation = JdcrCameraOperation.Close
 
     init {
-        context.applicationContext.let {
-            initCamera(it)
-        }
-    }
-
-    private fun initCamera(context: Context) {
-        _scope.launch(Dispatchers.Default) {
-            getProvider(context)
-        }
-    }
-
-    private suspend fun getProvider(context: Context): Result<ProcessCameraProvider> {
-        cameraProvider?.let { return Result.success(it) }
-        cameraMutex.withLock {
-            cameraProvider?.let { return Result.success(it) }
-            return suspendCancellableCoroutine { conti ->
-                val future = ProcessCameraProvider.getInstance(context.applicationContext)
-                runCatching {
-                    future.addListener({
-                        cameraProvider = future.get()
-                        JdcrCameraLog.i("相机初始化成功")
-                        conti.resume(Result.success(cameraProvider!!), null)
-                    }, ContextCompat.getMainExecutor(context))
-                    conti.invokeOnCancellation {
-                        JdcrCameraLog.e("相机初始化被取消", it)
-                        future.cancel(true)
-                    }
-                }.onFailure {
-                    JdcrCameraLog.e("相机初始化异常", it)
-                    conti.resume(Result.failure(it), null)
+        val app = context.applicationContext
+        try {
+            val future = ProcessCameraProvider.getInstance(app)
+            future.addListener({
+                if (!destroyed) {
+                    val result = runCatching { future.get() }
+                    cameraProvider = result.getOrNull()
+                    initialized.complete(result)
                 }
-            }
+            }, ContextCompat.getMainExecutor(app))
+        } catch (error: Exception) {
+            initialized.complete(Result.failure(error))
         }
     }
 
@@ -176,16 +146,6 @@ class JdcrCameraHelper(
         }
     }
 
-    private fun rotationName(rotation: Int): String {
-        return when (rotation) {
-            Surface.ROTATION_0 -> "ROTATION_0(0°)"
-            Surface.ROTATION_90 -> "ROTATION_90(90°)"
-            Surface.ROTATION_180 -> "ROTATION_180(180°)"
-            Surface.ROTATION_270 -> "ROTATION_270(270°)"
-            else -> "UNKNOWN($rotation)"
-        }
-    }
-
     private fun getCameraSelector(): CameraSelector {
         val lensFacing =
             if (currentLensFacingBack) CameraSelector.LENS_FACING_BACK else CameraSelector.LENS_FACING_FRONT
@@ -200,96 +160,21 @@ class JdcrCameraHelper(
     }
 
     private fun getImageAnalysis(): ImageAnalysis {
-        val throttler = config.analysisConfig.throttler
-        var lastMs = 0L
-        fun isThrottlePass(): Boolean {
-            if (System.currentTimeMillis() - throttler > lastMs) {
-                lastMs = System.currentTimeMillis()
-                return true
-            }
-            return false
-        }
-
-        // 基础宽高比在创建时(主线程)取一次,与旧实现完全一致,避免在分析线程读 View 尺寸。
-        val previewBaseRatio: Float? =
-            if (config.previewConfig.enable && displayView.width > 0 && displayView.height > 0) {
-                displayView.width.toFloat() / displayView.height.toFloat()
-            } else {
-                null
-            }
-        // 仅 FILL_CENTER(中心裁剪铺满)下,“分析裁剪=预览可视区”的交换推导才成立;同样创建时取一次。
-        val centerCrop = config.previewConfig.scaleType == PreviewView.ScaleType.FILL_CENTER
-
-        // 每帧调用:非旋转时返回值与旧实现逐字节一致;仅当旋转 90/270 且中心裁剪时交换比例(1/base),
-        // 让识别裁剪跟随预览旋转后的可视区(见 relayoutPreviewView)。
-        fun resolveAnalysisRatio(rotation: JdcrCameraUIRotation): Float? {
-            val base = previewBaseRatio ?: return config.analysisConfig.targetAspectRatio
-            val swap = centerCrop && (rotation == JdcrCameraUIRotation.DEGREES_90 ||
-                rotation == JdcrCameraUIRotation.DEGREES_270)
-            return if (swap) 1f / base else base
-        }
-
-        fun applyUiRotation(bitmap: Bitmap, rotation: JdcrCameraUIRotation): Bitmap {
-            if (rotation != JdcrCameraUIRotation.DEGREES_0) {
-                val matrix = Matrix().apply {
-                    postRotate(rotation.value, bitmap.width / 2f, bitmap.height / 2f)
-                }
-                val rotated =
-                    Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
-                if (rotated != bitmap) {
-                    bitmap.recycle()
-                }
-                return rotated
-            }
-            return bitmap
-        }
-
-        var lastLoggedRotation = Int.MIN_VALUE
-        var lastLoggedRatio = Float.NaN
-        imageAnalysis = imageAnalysis ?: ImageAnalysis.Builder()
+        val previewRatio = if (config.previewConfig.enable && displayView.width > 0 && displayView.height > 0) {
+            displayView.width.toFloat() / displayView.height
+        } else null
+        val analysis = imageAnalysis ?: ImageAnalysis.Builder()
             .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-            //.setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
-            .build().apply {
-                JdcrCameraLog.i("ImageAnalysis的图片采样间隔ms:$throttler")
-                setAnalyzer(cameraExecutor) {
-                    val rotationDegrees = it.imageInfo.rotationDegrees
-                    if (rotationDegrees != lastLoggedRotation) {
-                        lastLoggedRotation = rotationDegrees
-                        JdcrCameraLog.i(
-                            "分析帧基础方向:" +
-                                "raw=${it.width}x${it.height}" +
-                                ",rawCrop=${it.cropRect.toShortString()}" +
-                                ",imageRotation=${rotationDegrees}°" +
-                                ",analysisTarget=${imageAnalysis?.targetRotation?.let(::rotationName)}" +
-                                ",uiRotation=${uiRotationDegrees.value}°" +
-                                ",后置=$currentLensFacingBack"
-                        )
-                    }
-                    if (isThrottlePass()) {
-                        val frameUiRotation = uiRotationDegrees
-                        // 每帧按当前 uiRotation 计算裁剪比例,确保旋转后识别裁剪跟随预览可视区。
-                        val ratio = resolveAnalysisRatio(frameUiRotation)
-                        val ratioValue = ratio ?: Float.NEGATIVE_INFINITY
-                        if (ratioValue != lastLoggedRatio) {
-                            lastLoggedRatio = ratioValue
-                            JdcrCameraLog.i(
-                                "分析裁剪比例:$ratio," +
-                                    "uiRotation=${frameUiRotation.value}°," +
-                                    "previewBaseRatio=$previewBaseRatio,centerCrop=$centerCrop"
-                            )
-                        }
-                        var bitmap = it.toJdcrBitmap(ratio, !currentLensFacingBack)
-                        bitmap = applyUiRotation(bitmap, frameUiRotation)
-                        if (frameUiRotation == uiRotationDegrees) {
-                            analysisImageFlow.tryEmit(bitmap)
-                        } else {
-                            bitmap.recycle()
-                        }
-                    }
-                    it.close()
-                }
-            }
-        return imageAnalysis!!
+            .build().also { imageAnalysis = it }
+        analysis.setAnalyzer(cameraExecutor, CameraFrameAnalyzer(
+            intervalMs = config.analysisConfig.throttler,
+            ratio = previewRatio ?: config.analysisConfig.targetAspectRatio,
+            centerCrop = previewRatio != null && config.previewConfig.scaleType == PreviewView.ScaleType.FILL_CENTER,
+            rotation = { uiRotationDegrees },
+            mirror = { !currentLensFacingBack },
+            output = analysisImageFlow,
+        ))
+        return analysis
     }
 
     private fun setupUseCases(config: JdcrCameraStartConfig): List<UseCase> {
@@ -314,60 +199,14 @@ class JdcrCameraHelper(
 
     private fun startCameraInternal(list: List<UseCase>): Result<Boolean> {
 
+        diagnostics?.cancel()
         lastOperation = JdcrCameraOperation.Open
 
-        fun observeState(cameraInfo: CameraInfo) {
-            JdcrCameraLog.i("camera添加状态监听")
-            cameraInfo.cameraState.observe(lifecycleOwner) { state ->
-                state.type.apply {
-                    val stateType = when (this) {
-                        CameraState.Type.PENDING_OPEN -> JdcrCameraState.Ready
-                        CameraState.Type.OPENING -> {
-                            JdcrCameraState.Opening
-                        }
-
-                        CameraState.Type.OPEN -> {
-                            JdcrCameraState.Opened
-                        }
-
-                        CameraState.Type.CLOSING -> JdcrCameraState.Closing
-                        CameraState.Type.CLOSED -> {
-//                            if (lastOperation is CameraOperation.Open) {
-//                                startCameraInternal(currentUseCases)
-//                            }
-                            JdcrCameraState.Closed
-                        }
-                    }
-                    JdcrCameraLog.d("收到camera状态变化:$stateType")
-                    updateState(stateType)
-//                    if (state is JdcrCameraState.Opened) {
-//                        if (lastOperation is JdcrCameraOperation.Close) {
-//                            JdcrCameraLog.d("相机已开启,但最后的操作是关闭相机,现在执行关闭")
-//                            internalClose()
-//                        }
-//                    }
-                }
-                state.error?.apply {
-                    val stateError = when (this.code) {
-                        CameraState.ERROR_STREAM_CONFIG -> JdcrCameraStateError.StreamConfigError()
-                        CameraState.ERROR_CAMERA_IN_USE -> JdcrCameraStateError.CameraInUse()
-                        CameraState.ERROR_MAX_CAMERAS_IN_USE -> JdcrCameraStateError.MaxCamerasInUse()
-                        CameraState.ERROR_OTHER_RECOVERABLE_ERROR -> JdcrCameraStateError.OtherRecoverableError()
-                        CameraState.ERROR_CAMERA_DISABLED -> JdcrCameraStateError.CameraDisabled()
-                        CameraState.ERROR_CAMERA_FATAL_ERROR -> JdcrCameraStateError.CameraFatalError()
-                        CameraState.ERROR_DO_NOT_DISTURB_MODE_ENABLED -> JdcrCameraStateError.DoNotDisturbModeEnabled()
-                        else -> JdcrCameraStateError.Unknown()
-                    }
-                    JdcrCameraLog.e("收到camera状态错误", IllegalStateException(stateError.message))
-                    updateState(JdcrCameraState.Error(stateError))
-                }
-            }
-        }
-
+        updateState(JdcrCameraState.IDLE)
         return runCatching {
             cameraProvider!!.apply {
                 JdcrCameraLog.i("移除camera状态监听")
-                camera?.cameraInfo?.cameraState?.removeObservers(lifecycleOwner)
+                camera?.cameraInfo?.cameraState?.removeObserver(cameraStateObserver)
                 unbind(*boundUseCases.toTypedArray())
                 camera =
                     bindToLifecycle(
@@ -375,10 +214,13 @@ class JdcrCameraHelper(
                         getCameraSelector(),
                         *list.toTypedArray()
                     ).apply {
-                        observeState(this.cameraInfo)
+                        cameraInfo.cameraState.observe(lifecycleOwner, cameraStateObserver)
                     }
                 boundUseCases = list
-                logBindDiagnostics(camera)
+                diagnostics = PreviewDiagnostics(context, preview).also {
+                    it.logBindDiagnostics(camera, getPreviewView(), currentLensFacingBack, list.size,
+                        imageAnalysis?.targetRotation, useCaseDirectionDescription())
+                }
             }
             JdcrCameraLog.i("启动相机,执行完成")
             true
@@ -389,68 +231,51 @@ class JdcrCameraHelper(
         }
     }
 
-    private fun invertRotation(rotation: Int): Int {
-        return when (rotation) {
-            Surface.ROTATION_0 -> Surface.ROTATION_0
-            Surface.ROTATION_90 -> Surface.ROTATION_270
-            Surface.ROTATION_180 -> Surface.ROTATION_180
-            else -> Surface.ROTATION_90
-        }
-    }
-
-    private fun isLastOperationOpen(): Boolean {
-        return lastOperation == JdcrCameraOperation.Open
-    }
-
-    private fun isOpenedInternal(): Boolean {
-        return isOpened()
-    }
-
     private fun checkStarted(config: JdcrCameraStartConfig): Boolean {
-        if (isOpenedInternal() && config == this.config) {
+        if (isOpened() && config == this.config) {
             JdcrCameraLog.d("相机已启动,且配置相同,不执行启动操作")
             return true
         }
         return false
     }
 
-    fun start(config: JdcrCameraStartConfig = JdcrCameraStartConfig.Capture): Result<Boolean> {
-        if (checkStarted(config)) return Result.success(true)
-        if (cameraProvider == null) {
-            val message = "相机未初始化完成"
-            JdcrCameraLog.d(message)
-            return Result.failure(JdcrCameraException(message))
-        }
-        this.config = config
-        JdcrCameraLog.i("调用相机启动,是否后置:" + config.lensFacingBack + ",将相机状态置空")
-        updateState(JdcrCameraState.IDLE)
-        currentUseCases = setupUseCases(config)
-        return runMain {
-            clearPreviewViewState()
-            startCameraInternal(currentUseCases)
-        }
+    private val requests = CameraRequests()
+
+    fun start(config: JdcrCameraStartConfig = JdcrCameraStartConfig.Capture): Result<Boolean> = runMain {
+        if (checkStarted(config)) return@runMain Result.success(true)
+        requests.replace()
+        bind(config)
     }
 
-    suspend fun startAndWait(config: JdcrCameraStartConfig = JdcrCameraStartConfig.Capture): Result<Boolean> {
-        if (checkStarted(config)) return Result.success(true)
-        if (cameraProvider == null) {
-            withTimeoutOrNull(3000) {
-                JdcrCameraLog.d("相机未初始化完成,等待初始化完成,直至三秒超时")
-                while (true) {
-                    if (cameraProvider == null) {
-                        delay(50)
-                    } else {
-                        return@withTimeoutOrNull
+    private fun bind(options: JdcrCameraStartConfig): Result<Boolean> {
+        if (destroyed) return Result.failure(JdcrCameraException("相机已销毁"))
+        if (cameraProvider == null) return Result.failure(JdcrCameraException("相机未初始化完成"))
+        config = options.snapshot()
+        val useCases = setupUseCases(config)
+        clearPreviewViewState()
+        return startCameraInternal(useCases)
+    }
+
+    suspend fun startAndWait(config: JdcrCameraStartConfig = JdcrCameraStartConfig.Capture): Result<Boolean> =
+        withContext(Dispatchers.Main.immediate) {
+            if (destroyed) return@withContext Result.failure(JdcrCameraException("相机已销毁"))
+            if (checkStarted(config)) return@withContext Result.success(true)
+            val snapshot = config.snapshot()
+            requests.await { result ->
+                val initial = withTimeoutOrNull(3000) {
+                    select<Result<ProcessCameraProvider>> {
+                        result.onAwait { Result.failure(JdcrCameraException("启动已结束")) }
+                        initialized.onAwait { it }
                     }
+                }
+                when {
+                    result.isCompleted -> result.await()
+                    initial == null -> Result.failure(JdcrCameraException("相机未初始化完成"))
+                    initial.isFailure -> Result.failure(initial.exceptionOrNull()!!)
+                    else -> bind(snapshot)
                 }
             }
         }
-        val result = start(config)
-        if (result.isFailure) {
-            return result
-        }
-        return stateFlow.mapNotNull { getOpenResult() }.first()
-    }
 
     fun capture(result: (Result<ImageProxy>) -> Unit) {
         JdcrCameraLog.i("执行拍照,返回ImageProxy")
@@ -493,14 +318,6 @@ class JdcrCameraHelper(
             })
     }
 
-    private fun openedSuccess(): Boolean {
-        return lastOperation is JdcrCameraOperation.Open && (stateFlow.value is JdcrCameraState.Opened)
-    }
-
-    private fun closedSuccess(): Boolean {
-        return isClosed()
-    }
-
     fun isOpened(): Boolean {
         return lastOperation is JdcrCameraOperation.Open && (stateFlow.value is JdcrCameraState.Opened)
     }
@@ -509,20 +326,18 @@ class JdcrCameraHelper(
         return lastOperation is JdcrCameraOperation.Close && (stateFlow.value is JdcrCameraState.Closed || stateFlow.value == JdcrCameraState.IDLE) && (camera == null && boundUseCases.isEmpty())
     }
 
-    suspend fun switchAndWait(facingBack: Boolean? = null): Result<Boolean> {
-        JdcrCameraLog.i("触发切换前后摄像头:$facingBack")
-        if (currentLensFacingBack == facingBack) {
-            JdcrCameraLog.d("不执行切换后置,当前就是:$facingBack")
-            return Result.success(true)
+    suspend fun switchAndWait(facingBack: Boolean? = null): Result<Boolean> =
+        withContext(Dispatchers.Main.immediate) {
+            if (destroyed) return@withContext Result.failure(JdcrCameraException("相机已销毁"))
+            if (currentLensFacingBack == facingBack) return@withContext Result.success(true)
+            val target = facingBack ?: !currentLensFacingBack
+            if (boundUseCases.isEmpty()) return@withContext startAndWait(config.copy(lensFacingBack = target))
+            requests.await {
+                currentLensFacingBack = target
+                config = config.copy(lensFacingBack = target)
+                startCameraInternal(boundUseCases)
+            }
         }
-        lastOperation = JdcrCameraOperation.Switch
-        currentLensFacingBack = facingBack ?: !currentLensFacingBack
-        val result = runMain { startCameraInternal(currentUseCases) }
-        if (result.isFailure) {
-            return result
-        }
-        return stateFlow.mapNotNull { getOpenResult() }.first()
-    }
 
     fun changeRotationClockwise() {
         runMain {
@@ -593,151 +408,6 @@ class JdcrCameraHelper(
             "uiRotation=${uiRotationDegrees.value}°,后置=$currentLensFacingBack"
     }
 
-    private fun logBindDiagnostics(camera: Camera?) {
-        runCatching {
-            val previewView = getPreviewView()
-            val sensorRotation = camera?.cameraInfo?.sensorRotationDegrees
-
-            // 多来源方向对比:定位是哪一层错位(view 所在 display / Activity 的 display / 配置方向)
-            val viewDisplayRotation = previewView.display?.rotation
-            val activityDisplayRotation =
-                (context as? android.app.Activity)?.windowManager?.defaultDisplay?.rotation
-            val viewContextDisplayRotation =
-                (previewView.context as? android.app.Activity)?.windowManager?.defaultDisplay?.rotation
-            val orientation = context.resources.configuration.orientation
-            val orientationName = when (orientation) {
-                android.content.res.Configuration.ORIENTATION_PORTRAIT -> "竖屏"
-                android.content.res.Configuration.ORIENTATION_LANDSCAPE -> "横屏"
-                else -> "未知($orientation)"
-            }
-            val previewTarget = preview?.targetRotation
-            val analysisTarget = imageAnalysis?.targetRotation
-
-            JdcrCameraLog.i(
-                "相机绑定:设备=" + Build.MANUFACTURER + "/" + Build.MODEL +
-                    ",sensorRotationDegrees=" + sensorRotation +
-                    ",view.display.rotation=" + (viewDisplayRotation?.let { rotationName(it) } ?: "null") +
-                    ",activity.display.rotation=" + (activityDisplayRotation?.let { rotationName(it) } ?: "null") +
-                    ",viewCtx.display.rotation=" + (viewContextDisplayRotation?.let { rotationName(it) } ?: "null") +
-                    ",configuration=" + orientationName +
-                    ",后置=" + currentLensFacingBack +
-                    ",绑定用例数=" + boundUseCases.size +
-                    ",previewView=" + previewView.width + "x" + previewView.height +
-                    ",layout=" + previewView.layoutParams.width + "x" + previewView.layoutParams.height +
-                    ",${useCaseDirectionDescription()}"
-            )
-            if (previewTarget != null && analysisTarget != null && previewTarget != analysisTarget) {
-                JdcrCameraLog.w(
-                    "[方向诊断]绑定后Preview与ImageAnalysis的targetRotation不一致:" +
-                        "preview=${rotationName(previewTarget)},analysis=${rotationName(analysisTarget)}"
-                )
-            }
-            logViewHierarchyTransforms(previewView)
-            // 渲染层的最终变换要等 surface 就绪+布局后才生效,多采样几次,一次跑够
-            previewView.postDelayed({ logPreviewRenderTransform(previewView, "0.8s") }, 800)
-            previewView.postDelayed({ logPreviewRenderTransform(previewView, "2s") }, 2000)
-            previewView.postDelayed({ logPreviewRenderTransform(previewView, "4s") }, 4000)
-        }.onFailure {
-            JdcrCameraLog.e("打印相机绑定方向诊断失败", it)
-        }
-    }
-
-    /**
-     * 一次打够:Preview 选定分辨率 + 需要的旋转(ResolutionInfo)、TextureView 实际变换矩阵、
-     * PreviewView 当前显示帧的尺寸。这是“画面到底转没转、谁转的”的最终证据。
-     */
-    private fun logPreviewRenderTransform(previewView: PreviewView, tag: String) {
-        runCatching {
-            // 1. Preview 用例自己选定的分辨率 + 它判断需要旋转多少度
-            val resInfo = preview?.resolutionInfo
-            val resStr = if (resInfo != null) {
-                "resolution=" + resInfo.resolution + ",rotationDegrees=" + resInfo.rotationDegrees
-            } else {
-                "resolutionInfo=null"
-            }
-
-            // 2. PreviewView 当前实际显示出来的帧(经过所有变换后用户看到的)
-            val shown = previewView.bitmap
-            val shownStr = if (shown != null) {
-                val orient = if (shown.width >= shown.height) "横(正常)" else "竖(疑似被转)"
-                "显示帧=" + shown.width + "x" + shown.height + "(" + orient + ")"
-            } else {
-                "显示帧=null"
-            }
-
-            // 3. 承载画面的 TextureView 的变换矩阵
-            val texture =
-                findChild(previewView) { it is android.view.TextureView } as? android.view.TextureView
-            val textureStr = if (texture != null) {
-                val m = android.graphics.Matrix()
-                texture.getTransform(m)
-                val v = FloatArray(9)
-                m.getValues(v)
-                val angle = Math.round(
-                    Math.toDegrees(
-                        Math.atan2(v[Matrix.MSKEW_X].toDouble(), v[Matrix.MSCALE_X].toDouble())
-                    )
-                )
-                "TextureView=" + texture.width + "x" + texture.height +
-                    ",估算旋转=" + angle + "°,scaleX=" + v[Matrix.MSCALE_X] +
-                    ",scaleY=" + v[Matrix.MSCALE_Y] + ",skewX=" + v[Matrix.MSKEW_X] +
-                    ",skewY=" + v[Matrix.MSKEW_Y]
-            } else {
-                val sv = findChild(previewView) { it is android.view.SurfaceView }
-                if (sv != null) "渲染层=SurfaceView(无法取transform)" else "未找到Texture/SurfaceView"
-            }
-
-            JdcrCameraLog.i("预览渲染层诊断[$tag]:$resStr | $shownStr | $textureStr")
-        }.onFailure {
-            JdcrCameraLog.e("打印预览渲染层诊断失败[$tag]", it)
-        }
-    }
-
-    private fun findChild(root: android.view.View, predicate: (android.view.View) -> Boolean): android.view.View? {
-        if (predicate(root)) return root
-        if (root is ViewGroup) {
-            for (i in 0 until root.childCount) {
-                findChild(root.getChildAt(i), predicate)?.let { return it }
-            }
-        }
-        return null
-    }
-
-    /**
-     * 从 previewView 向上逐级检查父 View 是否带 rotation/scale 变换。
-     * COMPATIBLE(TextureView)预览会继承祖先 View 的变换,宿主容器若被旋转会导致预览整体歪。
-     */
-    private fun logViewHierarchyTransforms(start: android.view.View) {
-        runCatching {
-            val sb = StringBuilder("预览视图祖先transform诊断(从预览往上):")
-            var v: android.view.View? = start
-            var depth = 0
-            var foundTransform = false
-            while (v != null && depth < 15) {
-                val hasTransform = v.rotation != 0f || v.rotationX != 0f || v.rotationY != 0f ||
-                    v.scaleX != 1f || v.scaleY != 1f
-                if (hasTransform) foundTransform = true
-                if (hasTransform || depth == 0) {
-                    sb.append("\n  [").append(depth).append("] ")
-                        .append(v.javaClass.simpleName)
-                        .append(" size=").append(v.width).append("x").append(v.height)
-                        .append(" rotation=").append(v.rotation)
-                        .append(" rotationX=").append(v.rotationX)
-                        .append(" rotationY=").append(v.rotationY)
-                        .append(" scaleX=").append(v.scaleX)
-                        .append(" scaleY=").append(v.scaleY)
-                        .append(if (hasTransform) "  <== 有变换!" else "")
-                }
-                v = v.parent as? android.view.View
-                depth++
-            }
-            if (!foundTransform) sb.append("\n  (祖先链未发现 rotation/scale 变换)")
-            JdcrCameraLog.i(sb.toString())
-        }.onFailure {
-            JdcrCameraLog.e("打印预览视图祖先transform失败", it)
-        }
-    }
-
     private fun clearPreviewViewState() {
         JdcrCameraLog.i("清扫预览视图状态")
         getPreviewView().apply {
@@ -750,37 +420,22 @@ class JdcrCameraHelper(
         requestedUiRotationDegrees = JdcrCameraUIRotation.DEGREES_0
     }
 
-    fun close(): Result<Boolean> {
-        JdcrCameraLog.i("触发关闭相机")
+    fun close(): Result<Boolean> = runMain {
+        diagnostics?.cancel()
+        diagnostics = null
         lastOperation = JdcrCameraOperation.Close
-        return internalClose()
-    }
-
-    suspend fun closeAndWait(): Result<Boolean> {
-        val result = close()
-        if (result.isFailure) {
-            return result
-        }
-        return stateFlow.mapNotNull { getCloseResult() }.first()
-    }
-
-    private fun internalClose(): Result<Boolean> {
-        if (isClosed()) {
-            JdcrCameraLog.i("已经是关闭状态")
-            return Result.success(true)
-        }
-        return runMain {
-            JdcrCameraLog.d("执行关闭相机(解绑)")
-            camera?.cameraInfo?.cameraState?.removeObservers(lifecycleOwner)
-            if (boundUseCases.isNotEmpty()) {
-                cameraProvider?.unbind(*boundUseCases.toTypedArray())
-                boundUseCases = emptyList()
-            }
+        requests.replace()
+        if (!isClosed()) {
+            camera?.cameraInfo?.cameraState?.removeObserver(cameraStateObserver)
+            if (boundUseCases.isNotEmpty()) cameraProvider?.unbind(*boundUseCases.toTypedArray())
+            boundUseCases = emptyList()
             camera = null
             updateState(JdcrCameraState.Closed)
-            Result.success(true)
         }
+        Result.success(true)
     }
+
+    suspend fun closeAndWait(): Result<Boolean> = close()
 
     fun isBackFacing(): Boolean {
         return currentLensFacingBack
@@ -791,8 +446,8 @@ class JdcrCameraHelper(
     }
 
     private fun updateState(state: JdcrCameraState) {
-        if (stateFlow.value == state) return
-        stateFlow.tryEmit(state)
+        stateFlow.value = state
+        if (lastOperation == JdcrCameraOperation.Open) getOpenResult()?.let(requests::finish)
     }
 
     fun getStateFlow(): StateFlow<JdcrCameraState> {
@@ -802,8 +457,8 @@ class JdcrCameraHelper(
     fun getOpenResult(): Result<Boolean>? {
         val value = stateFlow.value
         return when {
-            openedSuccess() -> Result.success(true)
-            closedSuccess() -> Result.failure(JdcrCameraException("最后的操作是关闭"))
+            isOpened() -> Result.success(true)
+            isClosed() -> Result.failure(JdcrCameraException("最后的操作是关闭"))
             value is JdcrCameraState.Error -> Result.failure(JdcrCameraException(value.error.toString()))
             else -> null
         }
@@ -812,8 +467,8 @@ class JdcrCameraHelper(
     fun getCloseResult(): Result<Boolean>? {
         val value = stateFlow.value
         return when {
-            closedSuccess() -> Result.success(true)
-            openedSuccess() -> Result.failure(JdcrCameraException("最后的操作是开启"))
+            isClosed() -> Result.success(true)
+            isOpened() -> Result.failure(JdcrCameraException("最后的操作是开启"))
             value is JdcrCameraState.Error -> Result.failure(JdcrCameraException(value.error.toString()))
             else -> null
         }
@@ -823,14 +478,17 @@ class JdcrCameraHelper(
         return analysisImageFlow
     }
 
-    fun onDestroy() {
-        JdcrCameraLog.i("触发onDestroy")
-        close()
-        cameraProvider = null
-        camera = null
-        capture = null
-        rootJob.cancelChildren()
-        cameraExecutor.shutdown()
+    fun onDestroy() = runMain {
+        if (!destroyed) {
+            destroyed = true
+            initialized.complete(Result.failure(JdcrCameraException("相机已销毁")))
+            close()
+            cameraProvider = null
+            imageAnalysis?.clearAnalyzer()
+            camera = null
+            capture = null
+            cameraExecutor.shutdown()
+        }
     }
 
 }

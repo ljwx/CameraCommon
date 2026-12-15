@@ -1,140 +1,78 @@
 package com.jdcr.jdcrcameracommon
 
-import android.content.Context
 import android.os.Bundle
-import android.widget.Toast
+import android.view.View
+import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.setContent
-import androidx.activity.enableEdgeToEdge
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.Button
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Text
-import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.tooling.preview.Preview
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import com.jdcr.jdcrcamerabase.JdcrCameraHelper
 import com.jdcr.jdcrcamerabase.JdcrCustomPreviewView
 import com.jdcr.jdcrcamerabase.config.JdcrCameraPreviewConfig
 import com.jdcr.jdcrcamerabase.config.JdcrCameraStartConfig
+import com.jdcr.jdcrcamerabase.config.JdcrPreviewOuterBorder
 import com.jdcr.jdcrcamerabase.util.JdcrCameraLog
-import com.jdcr.jdcrcameracommon.ui.theme.JdcrCameraCommonTheme
-import com.jdcr.jdcrcameragesture.JdcrGestureRecognizerHelper
-import com.jdcr.jdcrlog.JdcrLog
-import com.jdcr.jdcrlog.JdcrLogBase
-import com.jdcr.jdcrqrcode.JdcrQRCodeHelper
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+/**
+ * 复现 lunar(RecognizeJsApiJdcr)集成方式:
+ * - 普通 Activity + FrameLayout 容器(非 Compose)
+ * - 浮窗小窗预览(带边框、有 margin)
+ * - addView 后“立刻”用 Analysis(前置+预览+分析)启动,不等用户点按钮
+ *
+ * 目的:在 camerabase demo 里逼出 lunar 上“预览逆时针 90°、两侧黑边”的现象,
+ * 方便不发 SDK 直接定位/修复。
+ */
 class MainActivity : ComponentActivity() {
+
+    private var helper: JdcrCameraHelper? = null
+    private var previewView: JdcrCustomPreviewView? = null
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
         JdcrCameraLog.enable(true)
-        setContent {
-            JdcrCameraCommonTheme {
-                Scaffold(modifier = Modifier.fillMaxSize()) { innerPadding ->
-                    Greeting(
-                        name = "Android",
-                        modifier = Modifier.padding(innerPadding)
-                    )
-                }
-            }
-        }
-    }
-}
 
-@Composable
-fun Greeting(name: String, modifier: Modifier = Modifier) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    val scope = rememberCoroutineScope()
+        val root = FrameLayout(this)
+        setContentView(root)
 
-    val previewView = remember { JdcrCustomPreviewView(context, JdcrCameraPreviewConfig.getTest()) }
-    val helper = JdcrCameraHelper(context, lifecycleOwner, previewView)
-
-    LaunchedEffect(Unit) {
-//        return@LaunchedEffect
-        delay(500)
-        val modelAssetPath = "mediapipe/model/gesture_recognizer.task"
-        val option = JdcrGestureRecognizerHelper.Builder()
-            .setModelAssetPath(modelAssetPath)
-            .build()
-        val recognizer = JdcrGestureRecognizerHelper(context, option)
-//        helper.apply {
-//            getImageAnalysisBitmapFlow().collect {
-//                recognizer.recognizeAsyncBitmap(it)
-//            }
-//        }
-    }
-
-    LaunchedEffect(Unit) {
-        return@LaunchedEffect
-        delay(500)
-        startQRCode(previewView, context, lifecycleOwner)
-    }
-
-    Column {
-        Text(
-            text = "Hello $name!",
-            modifier = modifier
+        // 完全对齐 lunar 实测参数:openCamera CameraPreviewPosition(x=241,y=467,w=450,h=253)
+        // 关键:这是“横向”窗口(450x253≈16:9),和之前 demo 的竖窗(240x320)方向相反
+        val config = JdcrCameraPreviewConfig(
+            w = 450f,
+            h = 253f,
+            x = 241f,
+            y = 467f,
+            outerRadiusTop = 16f,
+            outerRadiusBottom = 16f,
+            outerBorder = JdcrPreviewOuterBorder()
         )
-        Button(onClick = {
-            scope.launch {
-                helper.startAndWait(JdcrCameraStartConfig.Test)
-            }
-        }) {
-            Text("开启")
-        }
-        Button(onClick = {
-            scope.launch {
-                previewView.startCapture()
-            }
-        }) {
-            Text("截图")
-        }
-        Button(onClick = {
-            scope.launch {
-                helper.closeAndWait()
-            }
-        }) {
-            Text("关闭")
-        }
-        AndroidView(factory = { context ->
-            previewView
-        }, update = {
 
-        })
+        startLikeLunar(root, config)
     }
-}
 
-private suspend fun startQRCode(
-    previewView: JdcrCustomPreviewView,
-    context: Context,
-    lifecycleOwner: androidx.lifecycle.LifecycleOwner
-) {
-    val helper = JdcrCameraHelper(context, lifecycleOwner, previewView)
-    helper.startAndWait(JdcrCameraStartConfig.QRCode)
-    val scanner = JdcrQRCodeHelper()
-    helper.getImageAnalysisBitmapFlow().collect {
-        scanner.scan(it).onSuccess {
-            Toast.makeText(context, it, Toast.LENGTH_SHORT).show()
+    /**
+     * 严格对照 RecognizeJsApiJdcr.startHandRecognize 的顺序:
+     * 创建 previewView -> INVISIBLE -> addView -> 设置 margin/requestLayout -> VISIBLE -> 立刻 startAndWait(Analysis)
+     */
+    private fun startLikeLunar(root: FrameLayout, config: JdcrCameraPreviewConfig) {
+        val preview = JdcrCustomPreviewView(this, config)
+        previewView = preview
+        helper = JdcrCameraHelper(this, this, preview)
+
+        preview.visibility = View.INVISIBLE
+        root.addView(preview)
+        preview.visibility = View.VISIBLE
+
+        // 对应 startCamera(option):加完 view 立刻启动,不等布局/不等点击
+        lifecycleScope.launch {
+            val result = helper?.startAndWait(JdcrCameraStartConfig.Analysis)
+            JdcrCameraLog.i("复现启动结果:$result")
         }
     }
-}
 
-@Preview(showBackground = true)
-@Composable
-fun GreetingPreview() {
-    JdcrCameraCommonTheme {
-        Greeting("Android")
+    override fun onDestroy() {
+        super.onDestroy()
+        helper?.onDestroy()
+        helper = null
+        previewView = null
     }
 }

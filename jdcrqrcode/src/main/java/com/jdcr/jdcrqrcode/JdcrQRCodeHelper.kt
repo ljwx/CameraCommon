@@ -25,7 +25,7 @@ class JdcrQRCodeHelper {
 
                 val reader = MultiFormatReader()
                 val result = reader.decode(binaryBitmap).text
-                JdcrQRCodeLog.i("二维码识别结果:$result")
+                JdcrQRCodeLog.i("二维码识别成功")
                 Result.success(result)
             } catch (e: NotFoundException) {
                 JdcrQRCodeLog.w("未发现二维码")
