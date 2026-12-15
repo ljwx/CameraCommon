@@ -11,6 +11,17 @@ import kotlinx.coroutines.withContext
 
 class JdcrQRCodeHelper {
 
+    /** Decodes ARGB pixels on the calling thread without logging the payload. */
+    fun scan(width: Int, height: Int, pixels: IntArray): Result<String> {
+        require(width > 0 && height > 0 && width.toLong() * height <= pixels.size)
+        val source = RGBLuminanceSource(width, height, pixels)
+        return try {
+            Result.success(MultiFormatReader().decode(BinaryBitmap(HybridBinarizer(source))).text)
+        } catch (error: com.google.zxing.ReaderException) {
+            Result.failure(error)
+        }
+    }
+
     suspend fun scan(bitmap: Bitmap): Result<String> {
         return withContext(Dispatchers.Default) {
             try {
@@ -19,12 +30,7 @@ class JdcrQRCodeHelper {
                 val pixels = IntArray(width * height)
                 bitmap.getPixels(pixels, 0, width, 0, 0, width, height)
 
-                val source = RGBLuminanceSource(width, height, pixels)
-                val binarizer = HybridBinarizer(source)
-                val binaryBitmap = BinaryBitmap(binarizer)
-
-                val reader = MultiFormatReader()
-                val result = reader.decode(binaryBitmap).text
+                val result = scan(width, height, pixels).getOrThrow()
                 JdcrQRCodeLog.i("二维码识别成功")
                 Result.success(result)
             } catch (e: NotFoundException) {
