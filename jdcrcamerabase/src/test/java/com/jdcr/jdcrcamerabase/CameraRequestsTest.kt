@@ -6,6 +6,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class CameraRequestsTest {
+    @Test fun matchingDirectionStillRequiresOpeningAfterCloseOrFailure() {
+        // 新实例默认后摄，关闭后保留原方向，绑定失败也会保留尝试过的方向。
+        assertEquals(true, lensSwitchTarget(currentBack = true, requestedBack = true, opened = false))
+        assertEquals(false, lensSwitchTarget(currentBack = false, requestedBack = false, opened = false))
+        assertNull(lensSwitchTarget(currentBack = false, requestedBack = false, opened = true))
+    }
+
+    @Test fun explicitChangeAndToggleStillSelectTheOtherLens() {
+        for (opened in listOf(false, true)) {
+            assertEquals(false, lensSwitchTarget(currentBack = true, requestedBack = false, opened = opened))
+            assertEquals(true, lensSwitchTarget(currentBack = false, requestedBack = null, opened = opened))
+        }
+    }
+
     @Test fun replacementAndClose() = runBlocking {
         val requests = CameraRequests()
         val previous = async(start = CoroutineStart.UNDISPATCHED) { requests.await { Result.success(true) } }

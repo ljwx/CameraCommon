@@ -22,6 +22,12 @@ class IosCamera {
     val states = state.asStateFlow()
     val preview = AVCaptureVideoPreviewLayer(session = session)
 
+    /** 包含权限、镜头、输入及启动失败。切换失败时以本次返回值判断结果，旧会话可能仍可用。 */
+    fun startResult(back: Boolean = true): Result<Unit> = cameraStartResult {
+        start(back)
+        state.value
+    }
+
     fun start(back: Boolean = true) {
         check(AVCaptureDevice.authorizationStatusForMediaType(AVMediaTypeVideo) == AVAuthorizationStatusAuthorized)
         val desired = if (back) AVCaptureDevicePositionBack else AVCaptureDevicePositionFront
@@ -50,6 +56,9 @@ class IosCamera {
             else JdcrCameraState.Error(com.jdcr.jdcrcamerabase.state.JdcrCameraStateError.Unknown())
     }
 
+    /** 设备不可拍照或系统拍摄失败时返回失败。close 和调用方触发的取消继续传播。 */
+    suspend fun captureResult(): Result<NSData> = cameraResult { capture() }
+
     /** 同一会话的拍摄串行执行。返回系统编码的照片，是否落盘由宿主决定。 */
     suspend fun capture(): NSData = captureLock.withLock {
         check(session.running && photos in session.outputs) { "当前相机不可拍照" }
@@ -72,6 +81,9 @@ class IosCamera {
         state.value = JdcrCameraState.Closed
     }
 }
+
+/** 空列表表示没有可读取的二维码，检测器不可用时返回失败。 */
+fun scanQrCodesResult(image: CIImage): Result<List<String>> = cameraResult { scanQrCodes(image) }
 
 fun scanQrCodes(image: CIImage): List<String> {
     val detector = checkNotNull(CIDetector.detectorOfType(CIDetectorTypeQRCode, null, null))

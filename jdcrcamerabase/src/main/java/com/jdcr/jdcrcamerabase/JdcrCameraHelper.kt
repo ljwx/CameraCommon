@@ -329,8 +329,8 @@ class JdcrCameraHelper(
     suspend fun switchAndWait(facingBack: Boolean? = null): Result<Boolean> =
         withContext(Dispatchers.Main.immediate) {
             if (destroyed) return@withContext Result.failure(JdcrCameraException("相机已销毁"))
-            if (currentLensFacingBack == facingBack) return@withContext Result.success(true)
-            val target = facingBack ?: !currentLensFacingBack
+            val target = lensSwitchTarget(currentLensFacingBack, facingBack, isOpened())
+                ?: return@withContext Result.success(true)
             if (boundUseCases.isEmpty()) return@withContext startAndWait(config.copy(lensFacingBack = target))
             requests.await {
                 currentLensFacingBack = target
