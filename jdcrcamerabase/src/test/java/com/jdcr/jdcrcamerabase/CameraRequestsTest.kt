@@ -18,6 +18,22 @@ class CameraRequestsTest {
         assertTrue(closing.await().isFailure)
     }
 
+    @Test fun immediateRetryKeepsTheLatestRequest() = runBlocking {
+        val requests = CameraRequests()
+        val starts = mutableListOf<String>()
+        val retry = async(Dispatchers.Unconfined) {
+            assertTrue(requests.await { starts += "first"; Result.success(true) }.isFailure)
+            requests.await { starts += "retry"; Result.success(true) }
+        }
+        val next = async(start = CoroutineStart.UNDISPATCHED) {
+            requests.await { starts += "next"; Result.success(true) }
+        }
+        requests.finish(Result.success(true))
+        assertEquals(listOf("first", "retry"), starts)
+        assertTrue(next.await().isFailure)
+        assertTrue(retry.await().isSuccess)
+    }
+
     @Test fun immediateAndRejected() = runBlocking {
         val requests = CameraRequests()
         assertTrue(requests.await { requests.finish(Result.success(true)); Result.success(true) }.isSuccess)
