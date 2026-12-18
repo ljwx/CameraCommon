@@ -11,7 +11,6 @@ import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
 import androidx.camera.core.ImageAnalysis
 import androidx.camera.core.ImageCapture
-import androidx.camera.core.ImageCaptureException
 import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.core.UseCase
@@ -70,11 +69,7 @@ class JdcrCameraHelper(
     private var boundUseCases: List<UseCase> = emptyList()
     private var diagnostics: PreviewDiagnostics? = null
 
-    @Volatile
-    private var uiRotationDegrees: JdcrCameraUIRotation = JdcrCameraUIRotation.DEGREES_0 //ui旋转角度
-
-    @Volatile
-    private var requestedUiRotationDegrees: JdcrCameraUIRotation = JdcrCameraUIRotation.DEGREES_0
+    private val rotationState = PreviewRotation()
 
     private val cameraExecutor = Executors.newSingleThreadExecutor()
 
@@ -170,7 +165,7 @@ class JdcrCameraHelper(
             intervalMs = config.analysisConfig.throttler,
             ratio = previewRatio ?: config.analysisConfig.targetAspectRatio,
             centerCrop = previewRatio != null && config.previewConfig.scaleType == PreviewView.ScaleType.FILL_CENTER,
-            rotation = { uiRotationDegrees },
+            rotation = { rotationState.applied },
             mirror = { !currentLensFacingBack },
             output = analysisImageFlow,
         ))
@@ -279,20 +274,7 @@ class JdcrCameraHelper(
 
     fun capture(result: (Result<ImageProxy>) -> Unit) {
         JdcrCameraLog.i("执行拍照,返回ImageProxy")
-        getCapture().takePicture(cameraExecutor, object : ImageCapture.OnImageCapturedCallback() {
-            override fun onCaptureSuccess(image: ImageProxy) {
-                super.onCaptureSuccess(image)
-                JdcrCameraLog.d("拍照成功,结果:" + image.imageInfo + ",format:" + image.format)
-                result(Result.success(image))
-            }
-
-            override fun onError(exception: ImageCaptureException) {
-                super.onError(exception)
-                JdcrCameraLog.e("拍照失败", exception)
-                result(Result.failure(exception))
-            }
-
-        })
+        getCapture().takePicture(cameraExecutor, imageCallback(result))
     }
 
     fun captureFile(
@@ -301,21 +283,7 @@ class JdcrCameraHelper(
     ) {
         val option = JdcrCameraUtils.getCacheOptions(context, !isBackFacing())
         JdcrCameraLog.i("执行拍照，返回Uri")
-        getCapture().takePicture(
-            option,
-            cameraExecutor,
-            object : ImageCapture.OnImageSavedCallback {
-                override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-                    JdcrCameraLog.d("拍照成功,结果:" + outputFileResults.savedUri.toString())
-                    callback.invoke(Result.success(outputFileResults.savedUri))
-                }
-
-                override fun onError(exception: ImageCaptureException) {
-                    JdcrCameraLog.e("拍照失败", exception)
-                    callback.invoke(Result.failure(exception))
-                }
-
-            })
+        getCapture().takePicture(option, cameraExecutor, fileCallback(callback))
     }
 
     fun isOpened(): Boolean {
@@ -341,34 +309,32 @@ class JdcrCameraHelper(
 
     fun changeRotationClockwise() {
         runMain {
-            val nextRotation = when (requestedUiRotationDegrees) {
-                JdcrCameraUIRotation.DEGREES_0 -> JdcrCameraUIRotation.DEGREES_90
-                JdcrCameraUIRotation.DEGREES_90 -> JdcrCameraUIRotation.DEGREES_180
-                JdcrCameraUIRotation.DEGREES_180 -> JdcrCameraUIRotation.DEGREES_270
-                JdcrCameraUIRotation.DEGREES_270 -> JdcrCameraUIRotation.DEGREES_0
-            }
-            changeRotation(nextRotation)
+            changeRotation(rotationState.nextClockwise())
         }
     }
 
     fun changeRotation(viewRotation: JdcrCameraUIRotation) {
         runMain {
-            val oldRotation = requestedUiRotationDegrees
+            val oldRotation = rotationState.requested
             JdcrCameraLog.i("触发手动旋转:old=${oldRotation.value}°,new=${viewRotation.value}°")
-            if (viewRotation == requestedUiRotationDegrees) {
-                JdcrCameraLog.i("忽略重复旋转请求:当前=${requestedUiRotationDegrees.value}°")
+            val request = rotationState.request(viewRotation)
+            if (request == null) {
+                JdcrCameraLog.i("忽略重复旋转请求:当前=${rotationState.requested.value}°")
                 return@runMain
             }
-            requestedUiRotationDegrees = viewRotation
             val previewView = getPreviewView()
             val parent = previewView.parent as? ViewGroup
 
             // 先完成目标宽高布局,再提交角度。否则会短暂出现“旧尺寸 + 新角度”的黑边。
             previewView.doOnNextLayout {
-                if (requestedUiRotationDegrees != viewRotation) return@doOnNextLayout
-                previewView.scaleType = config.previewConfig.scaleType
-                previewView.rotation = viewRotation.value
-                uiRotationDegrees = viewRotation
+                val applied = rotationState.applyIfCurrent(request) {
+                    previewView.scaleType = config.previewConfig.scaleType
+                    previewView.rotation = viewRotation.value
+                }
+                if (!applied) {
+                    JdcrCameraLog.d("忽略过期旋转")
+                    return@doOnNextLayout
+                }
                 JdcrCameraLog.i(
                     "手动旋转已应用:" +
                         "old=${oldRotation.value}°,new=${viewRotation.value}°" +
@@ -405,7 +371,7 @@ class JdcrCameraHelper(
             "analysis(target=${imageAnalysis?.targetRotation?.let(::rotationName)}," +
             "resolution=${analysisInfo?.resolution},crop=${analysisInfo?.cropRect}," +
             "rotation=${analysisInfo?.rotationDegrees})," +
-            "uiRotation=${uiRotationDegrees.value}°,后置=$currentLensFacingBack"
+            "uiRotation=${rotationState.applied.value}°,后置=$currentLensFacingBack"
     }
 
     private fun clearPreviewViewState() {
@@ -416,13 +382,13 @@ class JdcrCameraHelper(
             layoutParams.height = ViewGroup.LayoutParams.MATCH_PARENT
             requestLayout()
         }
-        uiRotationDegrees = JdcrCameraUIRotation.DEGREES_0
-        requestedUiRotationDegrees = JdcrCameraUIRotation.DEGREES_0
+        rotationState.reset()
     }
 
     fun close(): Result<Boolean> = runMain {
         diagnostics?.cancel()
         diagnostics = null
+        rotationState.reset()
         lastOperation = JdcrCameraOperation.Close
         requests.replace()
         if (!isClosed()) {
@@ -442,7 +408,7 @@ class JdcrCameraHelper(
     }
 
     fun getUIRotationDegrees(): JdcrCameraUIRotation {
-        return requestedUiRotationDegrees
+        return rotationState.requested
     }
 
     private fun updateState(state: JdcrCameraState) {
