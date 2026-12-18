@@ -15,6 +15,10 @@ class CropTest {
         assertEquals(2f, analysisRatio(2f, true, 180))
     }
 
+    @Test fun portraitRotationUsesTheSameCropInBothDirections() {
+        assertEquals(cameraCrop(1280, 720, 90, 0.75f), cameraCrop(1280, 720, 270, 0.75f))
+    }
+
     @Test fun invalid() {
         assertFailsWith<IllegalArgumentException> { cameraCrop(100, 100, 0, Float.NaN) }
         assertFailsWith<IllegalArgumentException> { cameraCrop(100, 100, 45) }

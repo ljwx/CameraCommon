@@ -11,7 +11,7 @@ internal fun imageCallback(result: (Result<ImageProxy>) -> Unit) =
     object : ImageCapture.OnImageCapturedCallback() {
         override fun onCaptureSuccess(image: ImageProxy) {
             super.onCaptureSuccess(image)
-            JdcrCameraLog.d("拍照成功,结果:" + image.imageInfo + ",format:" + image.format)
+            JdcrCameraLog.d("拍照完成，格式=${image.format}")
             result(Result.success(image))
         }
 
@@ -25,7 +25,7 @@ internal fun imageCallback(result: (Result<ImageProxy>) -> Unit) =
 internal fun fileCallback(callback: (Result<Uri?>) -> Unit) =
     object : ImageCapture.OnImageSavedCallback {
         override fun onImageSaved(outputFileResults: ImageCapture.OutputFileResults) {
-            JdcrCameraLog.d("拍照成功,结果:" + outputFileResults.savedUri.toString())
+            JdcrCameraLog.d("照片已保存")
             callback.invoke(Result.success(outputFileResults.savedUri))
         }
 

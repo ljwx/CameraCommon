@@ -161,7 +161,6 @@ class JdcrCustomPreviewView(
             } else {
                 canvas.drawRect(strokeRect, borderPaint)
             }
-            JdcrCameraLog.d("绘制遮罩完成")
         } catch (e: Exception) {
             JdcrCameraLog.d("绘制遮罩失败：${e.message}")
         }

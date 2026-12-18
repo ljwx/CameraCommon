@@ -48,7 +48,6 @@ class JdcrCameraHelper(
 ) {
 
     val coroutineExceptionHandler = CoroutineExceptionHandler { _, e ->
-        e.printStackTrace()
         JdcrCameraLog.e("JdcrCameraHelper协程收到异常", e)
     }
     private val initialized = kotlinx.coroutines.CompletableDeferred<Result<ProcessCameraProvider>>()
@@ -178,15 +177,12 @@ class JdcrCameraHelper(
                 currentLensFacingBack = lensFacingBack
                 if (previewConfig.enable) {
                     add(getPreview())
-                    JdcrCameraLog.i("添加预览case")
                 }
                 if (captureConfig.enable) {
                     add(getCapture())
-                    JdcrCameraLog.i("添加拍照case")
                 }
                 if (analysisConfig.enable) {
                     add(getImageAnalysis())
-                    JdcrCameraLog.i("添加分析case")
                 }
             }
         }
